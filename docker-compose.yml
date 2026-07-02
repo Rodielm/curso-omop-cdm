@@ -1,0 +1,172 @@
+services:
+  postgres:
+    image: postgres:15
+    container_name: omop-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-omop}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-omop}
+      POSTGRES_DB: ${POSTGRES_DB:-omop_cdm}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./ETL/data:/etl-data:ro
+      - ./sql:/sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-omop} -d ${POSTGRES_DB:-omop_cdm}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: omop-pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@example.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-admin}
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # --- Servicios de inicialización (corren una vez y terminan) ---
+  # Cada uno deja lista una precondición para el siguiente, de forma que al
+  # llegar al primer arranque real de `webapi` todos los datos y registros
+  # que necesita ya existen. Esto evita tener que reiniciar `webapi` a mano
+  # (cachea `source`/`source_daimon` en memoria solo en su arranque).
+
+  init-db:
+    image: postgres:15
+    container_name: omop-init-db
+    restart: "no"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-omop}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-omop}
+      POSTGRES_DB: ${POSTGRES_DB:-omop_cdm}
+    volumes:
+      - ./ETL/data:/etl-data:ro
+      - ./sql:/sql:ro
+    entrypoint: ["bash", "/sql/init-db.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  webapi-bootstrap:
+    image: ohdsi/webapi:2.15.2
+    container_name: omop-webapi-bootstrap
+    restart: "no"
+    environment:
+      DATASOURCE_DRIVERCLASSNAME: org.postgresql.Driver
+      DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-omop_cdm}
+      DATASOURCE_USERNAME: ${POSTGRES_USER:-omop}
+      DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-omop}
+      SPRING_JPA_PROPERTIES_HIBERNATE_DIALECT: org.hibernate.dialect.PostgreSQLDialect
+      SPRING_JPA_PROPERTIES_HIBERNATE_DEFAULT_SCHEMA: webapi
+      SPRING_BATCH_REPOSITORY_TABLEPREFIX: webapi.BATCH_
+      FLYWAY_DATASOURCE_DRIVERCLASSNAME: org.postgresql.Driver
+      FLYWAY_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-omop_cdm}
+      FLYWAY_DATASOURCE_USERNAME: ${POSTGRES_USER:-omop}
+      FLYWAY_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-omop}
+      FLYWAY_SCHEMAS: webapi
+      FLYWAY_PLACEHOLDERS_OHDSISCHEMA: webapi
+      FLYWAY_BASELINE_ON_MIGRATE: "true"
+      SECURITY_CORS_ENABLED: "true"
+      SECURITY_ORIGIN: http://localhost:${ATLAS_PORT:-8081}
+    volumes:
+      - ./sql/bootstrap-webapi-schema.sh:/bootstrap-webapi-schema.sh:ro
+    entrypoint: ["bash", "/bootstrap-webapi-schema.sh"]
+    depends_on:
+      init-db:
+        condition: service_completed_successfully
+
+  init-source:
+    image: postgres:15
+    container_name: omop-init-source
+    restart: "no"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-omop}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-omop}
+      POSTGRES_DB: ${POSTGRES_DB:-omop_cdm}
+    volumes:
+      - ./sql:/sql:ro
+    entrypoint: ["bash", "/sql/init-source.sh"]
+    depends_on:
+      webapi-bootstrap:
+        condition: service_completed_successfully
+
+  achilles:
+    image: ohdsi/broadsea-achilles:master
+    container_name: omop-achilles
+    restart: "no"
+    environment:
+      ACHILLES_DB_URI: "postgresql://postgres:5432/${POSTGRES_DB:-omop_cdm}"
+      ACHILLES_DB_USERNAME: ${POSTGRES_USER:-omop}
+      ACHILLES_DB_PASSWORD: ${POSTGRES_PASSWORD:-omop}
+      ACHILLES_CDM_SCHEMA: cdm
+      ACHILLES_VOCAB_SCHEMA: cdm
+      ACHILLES_RES_SCHEMA: results
+      ACHILLES_CDM_VERSION: "5.4"
+      ACHILLES_NUM_THREADS: "1"
+    volumes:
+      - ./sql/run-achilles-if-needed.sh:/run-achilles-if-needed.sh:ro
+    entrypoint: ["bash", "/run-achilles-if-needed.sh"]
+    depends_on:
+      init-source:
+        condition: service_completed_successfully
+
+  # --- Servicios de larga duración ---
+
+  webapi:
+    image: ohdsi/webapi:2.15.2
+    container_name: omop-webapi
+    restart: unless-stopped
+    environment:
+      DATASOURCE_DRIVERCLASSNAME: org.postgresql.Driver
+      DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-omop_cdm}
+      DATASOURCE_USERNAME: ${POSTGRES_USER:-omop}
+      DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-omop}
+      SPRING_JPA_PROPERTIES_HIBERNATE_DIALECT: org.hibernate.dialect.PostgreSQLDialect
+      SPRING_JPA_PROPERTIES_HIBERNATE_DEFAULT_SCHEMA: webapi
+      SPRING_BATCH_REPOSITORY_TABLEPREFIX: webapi.BATCH_
+      FLYWAY_DATASOURCE_DRIVERCLASSNAME: org.postgresql.Driver
+      FLYWAY_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-omop_cdm}
+      FLYWAY_DATASOURCE_USERNAME: ${POSTGRES_USER:-omop}
+      FLYWAY_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-omop}
+      FLYWAY_SCHEMAS: webapi
+      FLYWAY_PLACEHOLDERS_OHDSISCHEMA: webapi
+      FLYWAY_BASELINE_ON_MIGRATE: "true"
+      SECURITY_CORS_ENABLED: "true"
+      SECURITY_ORIGIN: http://localhost:${ATLAS_PORT:-8081}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/WebAPI/info || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
+    ports:
+      - "${WEBAPI_PORT:-8080}:8080"
+    depends_on:
+      achilles:
+        condition: service_completed_successfully
+
+  atlas:
+    image: ohdsi/atlas:latest
+    container_name: omop-atlas
+    restart: unless-stopped
+    environment:
+      WEBAPI_URL: http://localhost:${WEBAPI_PORT:-8080}/WebAPI/
+      ATLAS_INSTANCE_NAME: "Curso OMOP-CDM"
+    ports:
+      - "${ATLAS_PORT:-8081}:8080"
+    depends_on:
+      webapi:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  pgadmin_data:

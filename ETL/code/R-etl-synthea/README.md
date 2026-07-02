@@ -22,3 +22,23 @@ When installed, the package provides an `ETLSyntheaBuilder` R function that orch
 ## Remarks
 
 `ETLSyntheaBuilder` isn't quite fully compatible with DuckDB. As a workaround for now, we manually move the staged tables into the correct schema after loading them. See the `materializeSchemaQualifiedTables` function in [run.R](run.R) and [schemaFix.R](schemaFix.R) for details.
+
+## Running against PostgreSQL
+
+[run_postgres.R](run_postgres.R) runs the same pipeline against the PostgreSQL service defined in the repo's `docker-compose.yml`, instead of a local DuckDB file. PostgreSQL supports schemas natively, so the DuckDB-specific workaround in `schemaFix.R` is not needed.
+
+1. From the repo root, start the database: `cp .env.example .env && docker compose up -d`
+2. Place the input data in this directory:
+   - `data/syntheaRaw/`: raw Synthea CSV exports ([synthea_sample_data_csv_latest.zip](https://synthetichealth.github.io/synthea-sample-data/downloads/latest/synthea_sample_data_csv_latest.zip), unzipped).
+   - `data/vocabulary/`: OMOP vocabulary CSV files downloaded from [Athena](https://athena.ohdsi.org/) (requires a free account; you choose which vocabularies to include, e.g. SNOMED, RxNorm, LOINC).
+3. Export the same connection variables set in `.env` (or leave the defaults, which match `docker-compose.yml`):
+   ```bash
+   export POSTGRES_HOST=localhost
+   export POSTGRES_PORT=5432
+   export POSTGRES_DB=omop_cdm
+   export POSTGRES_USER=omop
+   export POSTGRES_PASSWORD=omop
+   ```
+4. Run the script: `Rscript run_postgres.R`
+
+Once finished, the `cdm` schema holds the populated OMOP CDM v5.4 tables and `synthea_native` holds the raw staging tables — both browsable from pgAdmin at http://localhost:5050.
